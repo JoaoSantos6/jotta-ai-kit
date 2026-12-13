@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+# jotta-speckit — CLI do framework de Spec-Driven Development.
+# Comandos: init | sync | update | doctor | uninstall | version | help
+set -eu
+
+JHOME="${JOTTA_SPECKIT_HOME:-$HOME/.jotta-speckit}"
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+
+# Resolve o core: override explícito (install.sh --local), instalação global ou execução direta do repositório do produto
+if [ -n "${JOTTA_SPECKIT_CORE:-}" ] && [ -d "$JOTTA_SPECKIT_CORE" ]; then CORE=$(cd "$JOTTA_SPECKIT_CORE" && pwd)
+elif [ -d "$JHOME/core" ]; then CORE="$JHOME/core"
+elif [ -d "$SCRIPT_DIR/../core" ]; then CORE=$(cd "$SCRIPT_DIR/../core" && pwd)
+else echo "erro: core/ não encontrado (rode o install.sh)"; exit 1; fi
+USERDIR="$JHOME/user"
+REGISTRY="$JHOME/cache/registry.json"
+
+log() { printf '%s\n' "$*"; }
+
+# ---------- resolução em camadas: core/ + user/ (override por nome) ----------
+stage_source() { # → imprime o caminho do diretório mesclado
+  local stage="${TMPDIR:-/tmp}/jotta-stage-$$"
+  rm -rf "$stage"; mkdir -p "$stage"
+  for sub in templates agents hooks commands; do
+    mkdir -p "$stage/$sub"
+    [ -d "$CORE/$sub" ] && cp -r "$CORE/$sub/." "$stage/$sub/" 2>/dev/null || true
+    [ -d "$USERDIR/$sub" ] && cp -r "$USERDIR/$sub/." "$stage/$sub/" 2>/dev/null || true
+  done
+  printf '%s' "$stage"
+}
+
+active_tools() { # lê tools de user/config.toml; default: todas
+  local cfg="$USERDIR/config.toml"
+  if [ -f "$cfg" ] && grep -q '^tools' "$cfg"; then
+    grep '^tools' "$cfg" | head -1 | grep -o '"[a-z]*"' | tr -d '"'
+  else
+    printf 'claude\ncursor\ncodex\n'
+  fi
+}
+
+run_adapters() { # <global|local> <source> <target_root>
+  local mode="$1" src="$2" tgt="$3" t
+  for t in $(active_tools); do
+    if [ -x "$CORE/adapters/$t/generate.sh" ] || [ -f "$CORE/adapters/$t/generate.sh" ]; then
+      bash "$CORE/adapters/$t/generate.sh" "$mode" "$src" "$tgt"
+    fi
+  done
+}
+
+register_repo() { # <path>
+  mkdir -p "$(dirname "$REGISTRY")"
+  local ver; ver=$(cat "$CORE/VERSION" 2>/dev/null || echo "dev")
+  local entry; entry=$(printf '{"path":"%s","version":"%s","date":"%s"}' "$1" "$ver" "$(date +%Y-%m-%d)")
+  if [ -f "$REGISTRY" ]; then
+    grep -v "\"path\":\"$1\"" "$REGISTRY" 2>/dev/null | grep -v '^\]$\|^\[$' > "$REGISTRY.tmp" || true
+    { echo '['; sed 's/$/,/' "$REGISTRY.tmp" 2>/dev/null | sed '$ s/,$//'; [ -s "$REGISTRY.tmp" ] && echo ','; echo "$entry"; echo ']'; } > "$REGISTRY"
+    rm -f "$REGISTRY.tmp"
+  else
+    printf '[\n%s\n]\n' "$entry" > "$REGISTRY"
+  fi
+}
+
+# ---------- init ----------
+cmd_init() {
+  local repo="${1:-.}"; repo=$(cd "$repo" && pwd)
+  local base="$repo/.jotta-speckit"
+  log "jotta-speckit init em $repo"
+  local src; src=$(stage_source)
+
+  mkdir -p "$base/docs/adr" "$base/docs/prd" "$base/docs/spec" "$base/docs/tasks" \
+           "$base/state" "$base/memory" "$base/skills"
+  # Cópia materializada: o repo nunca depende do home em runtime
+  for sub in templates agents hooks commands; do
+    mkdir -p "$base/$sub"; cp -r "$src/$sub/." "$base/$sub/"
+  done
+  chmod +x "$base"/hooks/*.sh 2>/dev/null || true
+
+  [ -f "$base/memory/constitution.md" ] || cp "$src/templates/constitution.md" "$base/memory/constitution.md"
+  [ -f "$base/state/workflow.json" ]    || cp "$src/templates/workflow.json" "$base/state/workflow.json"
+  [ -f "$base/state/tasks-board.md" ]   || sed 's/{{SPEC}}/—/' "$src/templates/tasks-board.md" > "$base/state/tasks-board.md"
+  [ -f "$base/skills/manifest.json" ]   || cp "$src/templates/manifest.json" "$base/skills/manifest.json"
+
+  # Superfícies nas pastas das ferramentas DO REPO (nunca dentro de .jotta-speckit/)
+  run_adapters local "$base" "$repo"
+  register_repo "$repo" 2>/dev/null || true
+  rm -rf "$src"
+
+  log ""
+  log "Gate de skills (RF-10):"
+  bash "$base/hooks/on-skills-check.sh" "$repo" || true
+  log "init concluído. Use /plan na sua ferramenta de IA para começar."
+}
+
+# ---------- sync ----------
+sync_one() {
+  local repo="$1" base
+  repo=$(cd "$repo" && pwd); base="$repo/.jotta-speckit"
+  [ -d "$base" ] || { log "pulado (sem .jotta-speckit): $repo"; return 0; }
+  local src; src=$(stage_source)
+  # Só arquivos de posse do framework; skills/, docs/, state/ e memory/ são intocados
+  for sub in templates agents hooks commands; do
+    mkdir -p "$base/$sub"; cp -r "$src/$sub/." "$base/$sub/"
+  done
+  chmod +x "$base"/hooks/*.sh 2>/dev/null || true
+  run_adapters local "$base" "$repo"
+  register_repo "$repo" 2>/dev/null || true
+  rm -rf "$src"
+  log "sync ok: $repo"
+}
+
+cmd_sync() {
+  if [ "${1:-}" = "--all" ]; then
+    [ -f "$REGISTRY" ] || { log "nenhum repo registrado"; return 0; }
+    grep -o '"path":"[^"]*"' "$REGISTRY" | sed 's/"path":"//; s/"$//' | while read -r p; do
+      [ -d "$p" ] && sync_one "$p"
+    done
+  else
+    sync_one "${1:-.}"
+  fi
+}
+
+# ---------- update ----------
+cmd_update() {
+  local url="${JOTTA_SPECKIT_REPO:-}"
+  [ -f "$JHOME/.source" ] && url=$(cat "$JHOME/.source")
+  if [ -z "$url" ]; then
+    log "fonte de update desconhecida — re-rode o install.sh do repositório do jotta-speckit"; return 1
+  fi
+  log "atualizando core/ a partir de $url (user/ é preservado integralmente)"
+  local tmp="${TMPDIR:-/tmp}/jotta-update-$$"
+  git clone --depth 1 "$url" "$tmp" >/dev/null 2>&1 || { log "clone falhou"; return 1; }
+  local payload="$tmp"; [ -d "$tmp/jotta-speckit/core" ] && payload="$tmp/jotta-speckit"
+  rm -rf "$JHOME/core"; cp -r "$payload/core" "$JHOME/core"
+  cp "$payload/bin/jotta-speckit" "$JHOME/bin/jotta-speckit"; chmod +x "$JHOME/bin/jotta-speckit"
+  rm -rf "$tmp"
+  log "core atualizado para $(cat "$JHOME/core/VERSION")."
+  if [ -f "$REGISTRY" ]; then
+    log "repos inicializados (atualize com 'jotta-speckit sync <path|--all>' — opt-in):"
+    grep -o '"path":"[^"]*"' "$REGISTRY" | sed 's/"path":"/  - /; s/"$//'
+  fi
+}
+
+# ---------- doctor ----------
+cmd_doctor() {
+  local ok=0
+  check() { if eval "$2" >/dev/null 2>&1; then log "  ✅ $1"; else log "  ❌ $1 — $3"; ok=1; fi; }
+  log "jotta-speckit doctor"
+  check "bash + git presentes" "command -v git" "instale o git"
+  check "core/ íntegro (VERSION)" "test -f '$CORE/VERSION'" "re-rode o install.sh"
+  check "hooks executáveis" "test -x '$CORE/hooks/on-plan-start.sh' || test -f '$CORE/hooks/on-plan-start.sh'" "chmod +x nos hooks"
+  check "PATH contém ~/.jotta-speckit/bin" "printf '%s' \"\$PATH\" | grep -q '.jotta-speckit/bin'" "abra novo terminal ou re-rode o install.sh"
+  command -v node >/dev/null 2>&1 && log "  ✅ node disponível (opcional)" || log "  ⚠️  node ausente (opcional — hooks degradam graciosamente)"
+  command -v k6   >/dev/null 2>&1 && log "  ✅ k6 disponível (opcional)"   || log "  ⚠️  k6 ausente (opcional — gate de perf degrada para checklist manual)"
+  return $ok
+}
+
+# ---------- uninstall ----------
+cmd_uninstall() {
+  log "removendo instalação global do jotta-speckit"
+  . "$CORE/adapters/common.sh"
+  for d in "$HOME/.claude/commands" "$HOME/.claude/agents" "$HOME/.cursor/rules" "$HOME/.cursor/commands" "$HOME/.codex/prompts"; do
+    remove_managed "$d"
+  done
+  for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.bash_profile"; do
+    [ -f "$rc" ] && sed -i.jotta-bak '/jotta-speckit\/bin/d' "$rc" 2>/dev/null && rm -f "$rc.jotta-bak" || true
+  done
+  rm -rf "$JHOME"
+  log "pronto. Repos já inicializados continuam funcionando (são autossuficientes)."
+}
+
+case "${1:-help}" in
+  init)      shift; cmd_init "$@";;
+  sync)      shift; cmd_sync "$@";;
+  update)    shift; cmd_update "$@";;
+  doctor)    shift; cmd_doctor "$@";;
+  uninstall) shift; cmd_uninstall "$@";;
+  version|--version|-v) cat "$CORE/VERSION";;
+  help|--help|-h|*)
+    cat <<'EOF'
+jotta-speckit — framework de Spec-Driven Development (PREVC)
+
+USO: jotta-speckit <comando>
+
+  init [path]          Inicializa .jotta-speckit/ no repo (core+user mesclados)
+                       e escreve as superfícies em .claude/ .cursor/ .codex/ AGENTS.md
+  sync [path|--all]    Regenera apenas os arquivos de posse do framework
+                       (skills/, docs/, state/ e memory/ nunca são tocados)
+  update               Atualiza core/ da instalação global (user/ preservado)
+  doctor               Valida PATH, dependências e integridade do core/
+  uninstall            Remove ~/.jotta-speckit e os arquivos jotta-* das ferramentas
+  version              Mostra a versão
+EOF
+    ;;
+esac

@@ -1,0 +1,16 @@
+# jotta-speckit — configuração global do usuário
+# Este arquivo vive em ~/.jotta-speckit/user/config.toml e NUNCA é sobrescrito em updates.
+
+[general]
+tools = ["claude", "cursor", "codex"]  # superfícies a gerar
+default_difficulty = "medio"           # facil | medio | dificil
+docs_language = "pt-BR"
+
+[judge]
+# O Juiz SEMPRE roda em modelo premium: Claude Opus ou GPT Sol. A economia de tokens do
+# jotta-speckit vem dos hooks determinísticos — nunca do julgamento.
+model_tier = "premium"                 # Claude Opus | GPT Sol
+
+[perf]
+# Ferramenta do gate de performance. Thresholds são definidos POR SPEC, nunca aqui.
+tool = "k6"                            # k6 | artillery | vegeta

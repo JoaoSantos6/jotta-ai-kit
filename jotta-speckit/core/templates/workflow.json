@@ -1,0 +1,9 @@
+{
+  "spec": null,
+  "current_task": null,
+  "next_task": null,
+  "prevc_phase": null,
+  "difficulty": null,
+  "plan_judge": "n/a",
+  "gates": { "qa": "n/a", "perf": "n/a", "security": "n/a" }
+}
